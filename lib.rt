@@ -1,0 +1,121 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use core::any::Any;
+use core::marker::PhantomData;
+use std::collections::VecDeque;
+
+// Each constructor establishes the input type of the next continuation.
+// Only this module can erase values or connect two queues.
+type Value = Box<dyn Any + Send>;
+type State<E> = Result<Value, E>;
+type Next<E> = Box<dyn FnOnce(State<E>) -> Plan<E> + Send>;
+struct Plan<E> {
+    state: State<E>,
+    steps: VecDeque<Next<E>>,
+}
+
+pub struct Effect<A, E> {
+    plan: Plan<E>,
+    output: PhantomData<A>,
+}
+
+fn take<A: Any>(v: Value) -> A {
+    match v.downcast::<A>() {
+        Ok(a) => *a,
+        Err(_) => panic!("effect continuation type mismatch"),
+    }
+}
+
+impl<A: Any + Send + 'static, E: Send + 'static> Effect<A, E> {
+    pub fn pure(a: A) -> Self {
+        Self { plan: Plan { state: Ok(Box::new(a)), steps: VecDeque::new() }, output: PhantomData }
+    }
+
+    pub fn fail(e: E) -> Self {
+        Self { plan: Plan { state: Err(e), steps: VecDeque::new() }, output: PhantomData }
+    }
+
+    pub fn defer<F: FnOnce() -> Result<A, E> + Send + 'static>(f: F) -> Self {
+        Effect::<(), E>::pure(()).flat_map(move |_| match f() {
+            Ok(a) => Self::pure(a),
+            Err(e) => Self::fail(e),
+        })
+    }
+
+    pub fn flat_map<B: Any + Send + 'static, F: FnOnce(A) -> Effect<B, E> + Send + 'static>(
+        mut self, f: F,
+    ) -> Effect<B, E> {
+        self.plan.steps.push_back(Box::new(move |s| match s {
+            Ok(v) => f(take::<A>(v)).plan,
+            Err(e) => Effect::<B, E>::fail(e).plan,
+        }));
+        Effect { plan: self.plan, output: PhantomData }
+    }
+
+    pub fn map<B: Any + Send + 'static, F: FnOnce(A) -> B + Send + 'static>(
+        self, f: F,
+    ) -> Effect<B, E> {
+        self.flat_map(move |a| Effect::pure(f(a)))
+    }
+
+    pub fn recover<F: FnOnce(E) -> Self + Send + 'static>(mut self, f: F) -> Self {
+        self.plan.steps.push_back(Box::new(move |s| match s {
+            Ok(v) => Plan { state: Ok(v), steps: VecDeque::new() },
+            Err(e) => f(e).plan,
+        }));
+        self
+    }
+
+    // None denotes cancellation. Recovery handles typed failures only.
+    pub fn run_until<F: Fn() -> bool>(self, cancelled: F) -> Option<Result<A, E>> {
+        let Plan { mut state, mut steps } = self.plan;
+        loop {
+            if cancelled() { return None; }
+            match steps.pop_front() {
+                None => return Some(state.map(|v| take::<A>(v))),
+                Some(next) => {
+                    let mut nested = next(state);
+                    state = nested.state;
+                    while let Some(step) = nested.steps.pop_back() {
+                        steps.push_front(step);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn run(self) -> Result<A, E> {
+        self.run_until(|| false).unwrap()
+    }
+}
+
+// Delay both the generator and each effect. A failed prefix skips the suffix.
+pub fn traverse<A: Send + 'static, B: Any + Send + 'static, E: Send + 'static,
+    F: FnMut(A) -> Effect<B, E> + Send + 'static>(
+    items: Vec<A>, f: F,
+) -> Effect<Vec<B>, E> {
+    // Return the next plan to the same interpreter so cancellation reaches
+    // the inner steps. No nested run and no eagerly constructed suffix.
+    fn step<A: Send + 'static, B: Any + Send + 'static, E: Send + 'static,
+        F: FnMut(A) -> Effect<B, E> + Send + 'static>(
+        mut rest: std::vec::IntoIter<A>, mut f: F, mut values: Vec<B>,
+    ) -> Effect<Vec<B>, E> {
+        match rest.next() {
+            None => Effect::pure(values),
+            Some(item) => f(item).flat_map(move |value| {
+                values.push(value);
+                step::<A,B,E,F>(rest, f, values)
+            }),
+        }
+    }
+    Effect::<(), E>::pure(()).flat_map::<Vec<B>, _>(move |_: ()| -> Effect<Vec<B>, E> {
+        let values = Vec::<B>::with_capacity(items.len());
+        step::<A,B,E,F>(items.into_iter(), f, values)
+    })
+}
+
+pub fn sequence<A: Any + Send + 'static, E: Send + 'static>(
+    items: Vec<Effect<A, E>>,
+) -> Effect<Vec<A>, E> {
+    traverse(items, |item| item)
+}

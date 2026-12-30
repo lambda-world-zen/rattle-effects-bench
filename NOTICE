@@ -1,0 +1,8 @@
+This project uses Rattle (Anthropic, Apache License 2.0).
+https://github.com/anthropics/rattle
+Apple silicon port and compiler distribution: https://github.com/lambda-world-zen/rattle-zen
+No compiler or standard library binaries are bundled.
+lib.rt is the original Rattle Effects core by Miguel Lemos and contributors.
+https://github.com/lambda-world-zen/rattle-effects
+The Scala example depends on Cats Effect (Typelevel, Apache License 2.0).
+https://github.com/typelevel/cats-effect
